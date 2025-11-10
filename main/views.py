@@ -1,0 +1,1100 @@
+import datetime
+from django.shortcuts import redirect, render
+from django.contrib import messages
+from .models import Student, Course, Announcement, Assignment, Submission, Material, Faculty, Department, Attendance, StudentDiscussion, FacultyDiscussion, Quiz, Question, StudentAnswer
+from django.template.defaulttags import register
+from django.db.models import Count, Q
+from django.http import HttpResponseRedirect
+from .forms import AnnouncementForm, AssignmentForm, MaterialForm, LoginForm, StudentDiscussionForm, FacultyDiscussionForm
+from itertools import chain
+from django.utils import timezone
+
+def is_student_authorised(request, code):
+    course = Course.objects.get(code=code)
+    if request.session.get('student_id') and course in Student.objects.get(student_id=request.session['student_id']).course.all():
+        return True
+    else:
+        return False
+
+def is_faculty_authorised(request, code):
+    if request.session.get('faculty_id') and code in Course.objects.filter(faculty_id=request.session['faculty_id']).values_list('code', flat=True):
+        return True
+    else:
+        return False
+
+# Custom Login page for both student and faculty
+def std_login(request):
+    error_messages = []
+
+    if request.method == 'POST':
+        form = LoginForm(request.POST)
+
+        if form.is_valid():
+            user_id = form.cleaned_data['id']
+            password = form.cleaned_data['password']
+
+            # Check Student
+            student = Student.objects.filter(student_id=user_id, password=password).first()
+            if student:
+                request.session['student_id'] = student.student_id
+                return redirect('myCourses')
+
+            # Check Faculty
+            faculty = Faculty.objects.filter(faculty_id=user_id, password=password).first()
+            if faculty:
+                request.session['faculty_id'] = faculty.faculty_id
+                return redirect('facultyCourses')
+
+            # If neither matched
+            error_messages.append("Invalid login credentials.")
+        else:
+            error_messages.append("Invalid form data.")
+    else:
+        form = LoginForm()
+
+    # Already logged in → redirect
+    if 'student_id' in request.session:
+        return redirect('myCourses')
+    if 'faculty_id' in request.session:
+        return redirect('facultyCourses')
+
+    context = {
+        'form': form,
+        'error_messages': error_messages
+    }
+    return render(request, 'login_page.html', context)
+
+# Clears the session on logout
+def std_logout(request):
+    request.session.flush()
+    return redirect('std_login')
+
+# Display all courses (student view)
+def myCourses(request):
+    try:
+        if request.session.get('student_id'):
+            student = Student.objects.get(
+                student_id=request.session['student_id'])
+            courses = student.course.all()
+            faculty = student.course.all().values_list('faculty_id', flat=True)
+
+            context = {
+                'courses': courses,
+                'student': student,
+                'faculty': faculty
+            }
+
+            return render(request, 'main/myCourses.html', context)
+        else:
+            return redirect('std_login')
+    except:
+        return render(request, 'error.html')
+
+# Display all courses (faculty view)
+def facultyCourses(request):
+    try:
+        if request.session['faculty_id']:
+            faculty = Faculty.objects.get(
+                faculty_id=request.session['faculty_id'])
+            courses = Course.objects.filter(
+                faculty_id=request.session['faculty_id'])
+            # Student count of each course to show on the faculty page
+            studentCount = Course.objects.all().annotate(student_count=Count('students'))
+
+            studentCountDict = {}
+
+            for course in studentCount:
+                studentCountDict[course.code] = course.student_count
+
+            @register.filter
+            def get_item(dictionary, course_code):
+                return dictionary.get(course_code)
+
+            context = {
+                'courses': courses,
+                'faculty': faculty,
+                'studentCount': studentCountDict
+            }
+
+            return render(request, 'main/facultyCourses.html', context)
+
+        else:
+            return redirect('std_login')
+    except:
+
+        return redirect('std_login')
+
+# Particular course page (student view)
+def course_page(request, code):
+    try:
+        course = Course.objects.get(code=code)
+        if is_student_authorised(request, code):
+            try:
+                announcements = Announcement.objects.filter(course_code=course)
+                assignments = Assignment.objects.filter(
+                    course_code=course.code)
+                materials = Material.objects.filter(course_code=course.code)
+
+            except:
+                announcements = None
+                assignments = None
+                materials = None
+
+            context = {
+                'course': course,
+                'announcements': announcements,
+                'assignments': assignments[:3],
+                'materials': materials,
+                'student': Student.objects.get(student_id=request.session['student_id'])
+            }
+
+            return render(request, 'main/course.html', context)
+
+        else:
+            return redirect('std_login')
+    except:
+        return render(request, 'error.html')
+
+# Particular course page (faculty view)
+def course_page_faculty(request, code):
+    course = Course.objects.get(code=code)
+    if request.session.get('faculty_id'):
+        try:
+            announcements = Announcement.objects.filter(course_code=course)
+            assignments = Assignment.objects.filter(
+                course_code=course.code)
+            materials = Material.objects.filter(course_code=course.code)
+            studentCount = Student.objects.filter(course=course).count()
+
+        except:
+            announcements = None
+            assignments = None
+            materials = None
+
+        context = {
+            'course': course,
+            'announcements': announcements,
+            'assignments': assignments[:3],
+            'materials': materials,
+            'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']),
+            'studentCount': studentCount
+        }
+
+        return render(request, 'main/faculty_course.html', context)
+    else:
+        return redirect('std_login')
+
+def error(request):
+    return render(request, 'error.html')
+
+# Display user profile(student & faculty)
+def profile(request, id):
+    try:
+        if request.session['student_id'] == id:
+            student = Student.objects.get(student_id=id)
+            return render(request, 'main/profile.html', {'student': student})
+        else:
+            return redirect('std_login')
+    except:
+        try:
+            if request.session['faculty_id'] == id:
+                faculty = Faculty.objects.get(faculty_id=id)
+                return render(request, 'main/faculty_profile.html', {'faculty': faculty})
+            else:
+                return redirect('std_login')
+        except:
+            return render(request, 'error.html')
+
+def addAnnouncement(request, code):
+    if is_faculty_authorised(request, code):
+        if request.method == 'POST':
+            form = AnnouncementForm(request.POST)
+            form.instance.course_code = Course.objects.get(code=code)
+            if form.is_valid():
+                form.save()
+                messages.success(
+                    request, 'Announcement added successfully.')
+                return redirect('/faculty/' + str(code))
+        else:
+            form = AnnouncementForm()
+        return render(request, 'main/announcement.html', {'course': Course.objects.get(code=code), 'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']), 'form': form})
+    else:
+        return redirect('std_login')
+
+def deleteAnnouncement(request, code, id):
+    if is_faculty_authorised(request, code):
+        try:
+            announcement = Announcement.objects.get(course_code=code, id=id)
+            announcement.delete()
+            messages.warning(request, 'Announcement deleted successfully.')
+            return redirect('/faculty/' + str(code))
+        except:
+            return redirect('/faculty/' + str(code))
+    else:
+        return redirect('std_login')
+
+def editAnnouncement(request, code, id):
+    if is_faculty_authorised(request, code):
+        announcement = Announcement.objects.get(course_code_id=code, id=id)
+        form = AnnouncementForm(instance=announcement)
+        context = {
+            'announcement': announcement,
+            'course': Course.objects.get(code=code),
+            'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']),
+            'form': form
+        }
+        return render(request, 'main/update-announcement.html', context)
+    else:
+        return redirect('std_login')
+
+def updateAnnouncement(request, code, id):
+    if is_faculty_authorised(request, code):
+        try:
+            announcement = Announcement.objects.get(course_code_id=code, id=id)
+            form = AnnouncementForm(request.POST, instance=announcement)
+            if form.is_valid():
+                form.save()
+                messages.info(request, 'Announcement updated successfully.')
+                return redirect('/faculty/' + str(code))
+        except:
+            return redirect('/faculty/' + str(code))
+
+    else:
+        return redirect('std_login')
+
+def addAssignment(request, code):
+    if is_faculty_authorised(request, code):
+        if request.method == 'POST':
+            form = AssignmentForm(request.POST, request.FILES)
+            form.instance.course_code = Course.objects.get(code=code)
+            if form.is_valid():
+                form.save()
+                messages.success(request, 'Assignment added successfully.')
+                return redirect('/faculty/' + str(code))
+        else:
+            form = AssignmentForm()
+        return render(request, 'main/assignment.html', {'course': Course.objects.get(code=code), 'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']), 'form': form})
+    else:
+        return redirect('std_login')
+
+def assignmentPage(request, code, id):
+    course = Course.objects.get(code=code)
+    if is_student_authorised(request, code):
+        assignment = Assignment.objects.get(course_code=course.code, id=id)
+        try:
+
+            submission = Submission.objects.get(assignment=assignment, student=Student.objects.get(
+                student_id=request.session['student_id']))
+
+            context = {
+                'assignment': assignment,
+                'course': course,
+                'submission': submission,
+                'time': datetime.datetime.now(),
+                'student': Student.objects.get(student_id=request.session['student_id']),
+                'courses': Student.objects.get(student_id=request.session['student_id']).course.all()
+            }
+
+            return render(request, 'main/assignment-portal.html', context)
+
+        except:
+            submission = None
+
+        context = {
+            'assignment': assignment,
+            'course': course,
+            'submission': submission,
+            'time': datetime.datetime.now(),
+            'student': Student.objects.get(student_id=request.session['student_id']),
+            'courses': Student.objects.get(student_id=request.session['student_id']).course.all()
+        }
+
+        return render(request, 'main/assignment-portal.html', context)
+    else:
+
+        return redirect('std_login')
+
+def allAssignments(request, code):
+    if is_faculty_authorised(request, code):
+        course = Course.objects.get(code=code)
+        assignments = Assignment.objects.filter(course_code=course)
+        studentCount = Student.objects.filter(course=course).count()
+
+        context = {
+            'assignments': assignments,
+            'course': course,
+            'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']),
+            'studentCount': studentCount
+
+        }
+        return render(request, 'main/all-assignments.html', context)
+    else:
+        return redirect('std_login')
+
+def allAssignmentsSTD(request, code):
+    if is_student_authorised(request, code):
+        course = Course.objects.get(code=code)
+        assignments = Assignment.objects.filter(course_code=course)
+        context = {
+            'assignments': assignments,
+            'course': course,
+            'student': Student.objects.get(student_id=request.session['student_id']),
+
+        }
+        return render(request, 'main/all-assignments-std.html', context)
+    else:
+        return redirect('std_login')
+
+def addSubmission(request, code, id):
+    try:
+        course = Course.objects.get(code=code)
+        if is_student_authorised(request, code):
+            # check if assignment is open
+            assignment = Assignment.objects.get(course_code=course.code, id=id)
+            if assignment.deadline < datetime.datetime.now():
+
+                return redirect('/assignment/' + str(code) + '/' + str(id))
+
+            if request.method == 'POST' and request.FILES['file']:
+                assignment = Assignment.objects.get(
+                    course_code=course.code, id=id)
+                submission = Submission(assignment=assignment, student=Student.objects.get(
+                    student_id=request.session['student_id']), file=request.FILES['file'],)
+                submission.status = 'Submitted'
+                submission.save()
+                return HttpResponseRedirect(request.path_info)
+            else:
+                assignment = Assignment.objects.get(
+                    course_code=course.code, id=id)
+                submission = Submission.objects.get(assignment=assignment, student=Student.objects.get(
+                    student_id=request.session['student_id']))
+                context = {
+                    'assignment': assignment,
+                    'course': course,
+                    'submission': submission,
+                    'time': datetime.datetime.now(),
+                    'student': Student.objects.get(student_id=request.session['student_id']),
+                    'courses': Student.objects.get(student_id=request.session['student_id']).course.all()
+                }
+
+                return render(request, 'main/assignment-portal.html', context)
+        else:
+            return redirect('std_login')
+    except:
+        return HttpResponseRedirect(request.path_info)
+
+def viewSubmission(request, code, id):
+    course = Course.objects.get(code=code)
+    if is_faculty_authorised(request, code):
+        try:
+            assignment = Assignment.objects.get(course_code_id=code, id=id)
+            submissions = Submission.objects.filter(
+                assignment_id=assignment.id)
+
+            context = {
+                'course': course,
+                'submissions': submissions,
+                'assignment': assignment,
+                'totalStudents': len(Student.objects.filter(course=course)),
+                'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']),
+                'courses': Course.objects.filter(faculty_id=request.session['faculty_id'])
+            }
+
+            return render(request, 'main/assignment-view.html', context)
+
+        except:
+            return redirect('/faculty/' + str(code))
+    else:
+        return redirect('std_login')
+
+def gradeSubmission(request, code, id, sub_id):
+    try:
+        course = Course.objects.get(code=code)
+        if is_faculty_authorised(request, code):
+            if request.method == 'POST':
+                assignment = Assignment.objects.get(course_code_id=code, id=id)
+                submissions = Submission.objects.filter(
+                    assignment_id=assignment.id)
+                submission = Submission.objects.get(
+                    assignment_id=id, id=sub_id)
+                submission.marks = request.POST['marks']
+                if request.POST['marks'] == 0:
+                    submission.marks = 0
+                submission.save()
+                return HttpResponseRedirect(request.path_info)
+            else:
+                assignment = Assignment.objects.get(course_code_id=code, id=id)
+                submissions = Submission.objects.filter(
+                    assignment_id=assignment.id)
+                submission = Submission.objects.get(
+                    assignment_id=id, id=sub_id)
+
+                context = {
+                    'course': course,
+                    'submissions': submissions,
+                    'assignment': assignment,
+                    'totalStudents': len(Student.objects.filter(course=course)),
+                    'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']),
+                    'courses': Course.objects.filter(faculty_id=request.session['faculty_id'])
+                }
+
+                return render(request, 'main/assignment-view.html', context)
+
+        else:
+            return redirect('std_login')
+    except:
+        return redirect('/error/')
+
+def addCourseMaterial(request, code):
+    if is_faculty_authorised(request, code):
+        if request.method == 'POST':
+            form = MaterialForm(request.POST, request.FILES)
+            form.instance.course_code = Course.objects.get(code=code)
+            if form.is_valid():
+                form.save()
+                messages.success(request, 'New course material added')
+                return redirect('/faculty/' + str(code))
+            else:
+                return render(request, 'main/course-material.html', {'course': Course.objects.get(code=code), 'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']), 'form': form})
+        else:
+            form = MaterialForm()
+            return render(request, 'main/course-material.html', {'course': Course.objects.get(code=code), 'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id']), 'form': form})
+    else:
+        return redirect('std_login')
+
+def deleteCourseMaterial(request, code, id):
+    if is_faculty_authorised(request, code):
+        course = Course.objects.get(code=code)
+        course_material = Material.objects.get(course_code=course, id=id)
+        course_material.delete()
+        messages.warning(request, 'Course material deleted')
+        return redirect('/faculty/' + str(code))
+    else:
+        return redirect('std_login')
+
+def courses(request):
+    if request.session.get('student_id') or request.session.get('faculty_id'):
+
+        courses = Course.objects.all()
+        if request.session.get('student_id'):
+            student = Student.objects.get(
+                student_id=request.session['student_id'])
+        else:
+            student = None
+        if request.session.get('faculty_id'):
+            faculty = Faculty.objects.get(
+                faculty_id=request.session['faculty_id'])
+        else:
+            faculty = None
+
+        enrolled = student.course.all() if student else None
+        accessed = Course.objects.filter(
+            faculty_id=faculty.faculty_id) if faculty else None
+
+        context = {
+            'faculty': faculty,
+            'courses': courses,
+            'student': student,
+            'enrolled': enrolled,
+            'accessed': accessed
+        }
+
+        return render(request, 'main/all-courses.html', context)
+
+    else:
+        return redirect('std_login')
+
+def departments(request):
+    if request.session.get('student_id') or request.session.get('faculty_id'):
+        departments = Department.objects.all()
+        if request.session.get('student_id'):
+            student = Student.objects.get(
+                student_id=request.session['student_id'])
+        else:
+            student = None
+        if request.session.get('faculty_id'):
+            faculty = Faculty.objects.get(
+                faculty_id=request.session['faculty_id'])
+        else:
+            faculty = None
+        context = {
+            'faculty': faculty,
+            'student': student,
+            'deps': departments
+        }
+
+        return render(request, 'main/departments.html', context)
+
+    else:
+        return redirect('std_login')
+
+def access(request, code):
+    if request.session.get('student_id'):
+        course = Course.objects.get(code=code)
+        student = Student.objects.get(student_id=request.session['student_id'])
+        if request.method == 'POST':
+            if (request.POST['key']) == str(course.studentKey):
+                student.course.add(course)
+                student.save()
+                return redirect('/my/')
+            else:
+                messages.error(request, 'Invalid key')
+                return HttpResponseRedirect(request.path_info)
+        else:
+            return render(request, 'main/access.html', {'course': course, 'student': student})
+
+    else:
+        return redirect('std_login')
+
+def search(request):
+    if request.session.get('student_id') or request.session.get('faculty_id'):
+        if request.method == 'GET' and request.GET['q']:
+            q = request.GET['q']
+            courses = Course.objects.filter(Q(code__icontains=q) | Q(
+                name__icontains=q) | Q(faculty__name__icontains=q))
+
+            if request.session.get('student_id'):
+                student = Student.objects.get(
+                    student_id=request.session['student_id'])
+            else:
+                student = None
+            if request.session.get('faculty_id'):
+                faculty = Faculty.objects.get(
+                    faculty_id=request.session['faculty_id'])
+            else:
+                faculty = None
+            enrolled = student.course.all() if student else None
+            accessed = Course.objects.filter(
+                faculty_id=faculty.faculty_id) if faculty else None
+
+            context = {
+                'courses': courses,
+                'faculty': faculty,
+                'student': student,
+                'enrolled': enrolled,
+                'accessed': accessed,
+                'q': q
+            }
+            return render(request, 'main/search.html', context)
+        else:
+            return HttpResponseRedirect(request.META.get('HTTP_REFERER'))
+    else:
+        return redirect('std_login')
+
+def changePasswordPrompt(request):
+    if request.session.get('student_id'):
+        student = Student.objects.get(student_id=request.session['student_id'])
+        return render(request, 'main/changePassword.html', {'student': student})
+    elif request.session.get('faculty_id'):
+        faculty = Faculty.objects.get(faculty_id=request.session['faculty_id'])
+        return render(request, 'main/changePasswordFaculty.html', {'faculty': faculty})
+    else:
+        return redirect('std_login')
+
+def changePhotoPrompt(request):
+    if request.session.get('student_id'):
+        student = Student.objects.get(student_id=request.session['student_id'])
+        return render(request, 'main/changePhoto.html', {'student': student})
+    elif request.session.get('faculty_id'):
+        faculty = Faculty.objects.get(faculty_id=request.session['faculty_id'])
+        return render(request, 'main/changePhotoFaculty.html', {'faculty': faculty})
+    else:
+        return redirect('std_login')
+
+def changePassword(request):
+    if request.session.get('student_id'):
+        student = Student.objects.get(
+            student_id=request.session['student_id'])
+        if request.method == 'POST':
+            if student.password == request.POST['oldPassword']:
+                # New and confirm password check is done in the client side
+                student.password = request.POST['newPassword']
+                student.save()
+                messages.success(request, 'Password was changed successfully')
+                return redirect('/profile/' + str(student.student_id))
+            else:
+                messages.error(
+                    request, 'Password is incorrect. Please try again')
+                return redirect('/changePassword/')
+        else:
+            return render(request, 'main/changePassword.html', {'student': student})
+    else:
+        return redirect('std_login')
+
+def changePasswordFaculty(request):
+    if request.session.get('faculty_id'):
+        faculty = Faculty.objects.get(
+            faculty_id=request.session['faculty_id'])
+        if request.method == 'POST':
+            if faculty.password == request.POST['oldPassword']:
+                # New and confirm password check is done in the client side
+                faculty.password = request.POST['newPassword']
+                faculty.save()
+                messages.success(request, 'Password was changed successfully')
+                return redirect('/facultyProfile/' + str(faculty.faculty_id))
+            else:
+                print('error')
+                messages.error(
+                    request, 'Password is incorrect. Please try again')
+                return redirect('/changePasswordFaculty/')
+        else:
+            print(faculty)
+            return render(request, 'main/changePasswordFaculty.html', {'faculty': faculty})
+    else:
+        return redirect('std_login')
+
+def changePhoto(request):
+    if request.session.get('student_id'):
+        student = Student.objects.get(
+            student_id=request.session['student_id'])
+        if request.method == 'POST':
+            if request.FILES['photo']:
+                student.photo = request.FILES['photo']
+                student.save()
+                messages.success(request, 'Photo was changed successfully')
+                return redirect('/profile/' + str(student.student_id))
+            else:
+                messages.error(
+                    request, 'Please select a photo')
+                return redirect('/changePhoto/')
+        else:
+            return render(request, 'main/changePhoto.html', {'student': student})
+    else:
+        return redirect('std_login')
+
+def changePhotoFaculty(request):
+    if request.session.get('faculty_id'):
+        faculty = Faculty.objects.get(
+            faculty_id=request.session['faculty_id'])
+        if request.method == 'POST':
+            if request.FILES['photo']:
+                faculty.photo = request.FILES['photo']
+                faculty.save()
+                messages.success(request, 'Photo was changed successfully')
+                return redirect('/facultyProfile/' + str(faculty.faculty_id))
+            else:
+                messages.error(
+                    request, 'Please select a photo')
+                return redirect('/changePhotoFaculty/')
+        else:
+            return render(request, 'main/changePhotoFaculty.html', {'faculty': faculty})
+    else:
+        return redirect('std_login')
+
+def guestStudent(request):
+    request.session.flush()
+    try:
+        student = Student.objects.get(name='Guest Student')
+        request.session['student_id'] = str(student.student_id)
+        return redirect('myCourses')
+    except:
+        return redirect('std_login')
+
+def guestFaculty(request):
+    request.session.flush()
+    try:
+        faculty = Faculty.objects.get(name='Guest Faculty')
+        request.session['faculty_id'] = str(faculty.faculty_id)
+        return redirect('facultyCourses')
+    except:
+        return redirect('std_login')
+
+
+# Attendance Views
+def attendance(request, code):
+    if is_faculty_authorised(request, code):
+        course = Course.objects.get(code=code)
+        students = Student.objects.filter(course__code=code)
+
+        return render(request, 'main/attendance.html', {'students': students, 'course': course, 'faculty': Faculty.objects.get(course=course)})
+
+
+def createRecord(request, code):
+    if is_faculty_authorised(request, code):
+        if request.method == 'POST':
+            date = request.POST['dateCreate']
+            course = Course.objects.get(code=code)
+            students = Student.objects.filter(course__code=code)
+            # check if attendance record already exists for the date
+            if Attendance.objects.filter(date=date, course=course).exists():
+                return render(request, 'main/attendance.html', {'code': code, 'students': students, 'course': course, 'faculty': Faculty.objects.get(course=course), 'error': "Attendance record already exists for the date " + date})
+            else:
+                for student in students:
+                    attendance = Attendance(
+                        student=student, course=course, date=date, status=False)
+                    attendance.save()
+
+                messages.success(
+                    request, 'Attendance record created successfully for the date ' + date)
+                return redirect('/attendance/' + str(code))
+        else:
+            return redirect('/attendance/' + str(code))
+    else:
+        return redirect('std_login')
+
+
+def loadAttendance(request, code):
+    if is_faculty_authorised(request, code):
+        if request.method == 'POST':
+            date = request.POST['date']
+            course = Course.objects.get(code=code)
+            students = Student.objects.filter(course__code=code)
+            attendance = Attendance.objects.filter(course=course, date=date)
+            # check if attendance record exists for the date
+            if attendance.exists():
+                return render(request, 'main/attendance.html', {'code': code, 'students': students, 'course': course, 'faculty': Faculty.objects.get(course=course), 'attendance': attendance, 'date': date})
+            else:
+                return render(request, 'main/attendance.html', {'code': code, 'students': students, 'course': course, 'faculty': Faculty.objects.get(course=course), 'error': 'Could not load. Attendance record does not exist for the date ' + date})
+        else:
+            return redirect('/attendance/' + str(code))
+    else:
+        return redirect('std_login')
+
+
+def submitAttendance(request, code):
+    if is_faculty_authorised(request, code):
+        try:
+            students = Student.objects.filter(course__code=code)
+            course = Course.objects.get(code=code)
+            if request.method == 'POST':
+                date = request.POST['datehidden']
+                for student in students:
+                    attendance = Attendance.objects.get(
+                        student=student, course=course, date=date)
+                    if request.POST.get(str(student.student_id)) == '1':
+                        attendance.status = True
+                    else:
+                        attendance.status = False
+                    attendance.save()
+                messages.success(
+                    request, 'Attendance record submitted successfully for the date ' + date)
+                return redirect('/attendance/' + str(code))
+
+            else:
+                return render(request, 'main/attendance.html', {'code': code, 'students': students, 'course': course, 'faculty': Faculty.objects.get(course=course)})
+        except:
+            return render(request, 'main/attendance.html', {'code': code, 'error': "Error! could not save", 'students': students, 'course': course, 'faculty': Faculty.objects.get(course=course)})
+
+
+# Discussion Views
+def context_list(course):
+    try:
+        studentDis = StudentDiscussion.objects.filter(course=course)
+        facultyDis = FacultyDiscussion.objects.filter(course=course)
+        discussions = list(chain(studentDis, facultyDis))
+        discussions.sort(key=lambda x: x.sent_at, reverse=True)
+
+        for dis in discussions:
+            if dis.__class__.__name__ == 'StudentDiscussion':
+                dis.author = Student.objects.get(student_id=dis.sent_by_id)
+            else:
+                dis.author = Faculty.objects.get(faculty_id=dis.sent_by_id)
+    except:
+        discussions = []
+
+    return discussions
+
+
+def discussion(request, code):
+    if is_student_authorised(request, code):
+        course = Course.objects.get(code=code)
+        student = Student.objects.get(student_id=request.session['student_id'])
+        discussions = context_list(course)
+        form = StudentDiscussionForm()
+        context = {
+            'course': course,
+            'student': student,
+            'discussions': discussions,
+            'form': form,
+        }
+        return render(request, 'main/discussion.html', context)
+
+    elif is_faculty_authorised(request, code):
+        course = Course.objects.get(code=code)
+        faculty = Faculty.objects.get(faculty_id=request.session['faculty_id'])
+        discussions = context_list(course)
+        form = FacultyDiscussionForm()
+        context = {
+            'course': course,
+            'faculty': faculty,
+            'discussions': discussions,
+            'form': form,
+        }
+        return render(request, 'main/discussion.html', context)
+    else:
+        return redirect('std_login')
+
+
+def send(request, code, std_id):
+    if is_student_authorised(request, code):
+        if request.method == 'POST':
+            form = StudentDiscussionForm(request.POST)
+            if form.is_valid():
+                content = form.cleaned_data['content']
+                course = Course.objects.get(code=code)
+                try:
+                    student = Student.objects.get(student_id=std_id)
+                except:
+                    return redirect('discussion', code=code)
+                StudentDiscussion.objects.create(
+                    content=content, course=course, sent_by=student)
+                return redirect('discussion', code=code)
+            else:
+                return redirect('discussion', code=code)
+        else:
+            return redirect('discussion', code=code)
+    else:
+        return render(request, 'std_login.html')
+
+
+def send_fac(request, code, fac_id):
+    if is_faculty_authorised(request, code):
+        if request.method == 'POST':
+            form = FacultyDiscussionForm(request.POST)
+            if form.is_valid():
+                content = form.cleaned_data['content']
+                course = Course.objects.get(code=code)
+                try:
+                    faculty = Faculty.objects.get(faculty_id=fac_id)
+                except:
+                    return redirect('discussion', code=code)
+                FacultyDiscussion.objects.create(
+                    content=content, course=course, sent_by=faculty)
+                return redirect('discussion', code=code)
+            else:
+                return redirect('discussion', code=code)
+        else:
+            return redirect('discussion', code=code)
+    else:
+        return render(request, 'std_login.html')
+
+
+# Quiz Views
+def quiz(request, code):
+    try:
+        course = Course.objects.get(code=code)
+        if is_faculty_authorised(request, code):
+            if request.method == 'POST':
+                title = request.POST.get('title')
+                description = request.POST.get('description')
+                start = request.POST.get('start')
+                end = request.POST.get('end')
+                publish_status = bool(request.POST.get('checkbox'))
+                quiz = Quiz.objects.create(
+                    title=title,
+                    description=description,
+                    start=start,
+                    end=end,
+                    publish_status=publish_status,
+                    course=course
+                )
+                return redirect('addQuestion', code=code, quiz_id=quiz.id)
+            return render(request, 'main/quiz.html', {
+                'course': course,
+                'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id'])
+            })
+        else:
+            return redirect('std_login')
+    except:
+        return render(request, 'error.html')
+
+
+def addQuestion(request, code, quiz_id):
+    try:
+        course = Course.objects.get(code=code)
+        if is_faculty_authorised(request, code):
+            quiz = Quiz.objects.get(id=quiz_id)
+            if request.method == 'POST':
+                question_text = request.POST.get('question')
+                marks = request.POST.get('marks')
+                explanation = request.POST.get('explanation')
+
+                Question.objects.create(
+                    quiz=quiz,
+                    question=question_text,
+                    marks=marks,
+                    explanation=explanation
+                )
+                messages.success(request, 'Question added successfully')
+
+                if 'saveOnly' in request.POST:
+                    return redirect('allQuizzes', code=code)
+
+            return render(request, 'main/addQuestion.html', {
+                'course': course,
+                'quiz': quiz,
+                'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id'])
+            })
+        else:
+            return redirect('std_login')
+    except:
+        return render(request, 'error.html')
+
+
+def allQuizzes(request, code):
+    if is_faculty_authorised(request, code):
+        course = Course.objects.get(code=code)
+        quizzes = Quiz.objects.filter(course=course)
+        for quiz in quizzes:
+            quiz.total_questions = quiz.question_set.count()
+            quiz.started = quiz.start < datetime.datetime.now()
+            quiz.save()
+        return render(request, 'main/allQuizzes.html', {
+            'course': course,
+            'quizzes': quizzes,
+            'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id'])
+        })
+    else:
+        return redirect('std_login')
+
+
+def myQuizzes(request, code):
+    if is_student_authorised(request, code):
+        course = Course.objects.get(code=code)
+        quizzes = Quiz.objects.filter(course=course)
+        student = Student.objects.get(student_id=request.session['student_id'])
+
+        active_quizzes, previous_quizzes = [], []
+        for quiz in quizzes:
+            if quiz.end < timezone.now() or quiz.studentanswer_set.filter(student=student).exists():
+                previous_quizzes.append(quiz)
+            else:
+                active_quizzes.append(quiz)
+
+        for quiz in quizzes:
+            quiz.attempted = quiz.studentanswer_set.filter(student=student).exists()
+
+        # For descriptive questions: no auto-grading
+        for quiz in previous_quizzes:
+            quiz.total_marks_obtained = None  # Faculty must grade
+            quiz.total_marks = sum(q.marks for q in quiz.question_set.all())
+            quiz.percentage = None
+            quiz.total_questions = quiz.question_set.count()
+
+        for quiz in active_quizzes:
+            quiz.total_questions = quiz.question_set.count()
+
+        return render(request, 'main/myQuizzes.html', {
+            'course': course,
+            'quizzes': quizzes,
+            'active_quizzes': active_quizzes,
+            'previous_quizzes': previous_quizzes,
+            'student': student,
+        })
+    else:
+        return redirect('std_login')
+
+
+def startQuiz(request, code, quiz_id):
+    if is_student_authorised(request, code):
+        course = Course.objects.get(code=code)
+        quiz = Quiz.objects.get(id=quiz_id)
+        questions = quiz.question_set.all()
+        total_marks = sum(q.marks for q in questions)
+        quiz.total_marks = total_marks
+
+        return render(request, 'main/portalStdNew.html', {
+            'course': course,
+            'quiz': quiz,
+            'questions': questions,
+            'total_questions': questions.count(),
+            'student': Student.objects.get(student_id=request.session['student_id'])
+        })
+    else:
+        return redirect('std_login')
+
+
+def studentAnswer(request, code, quiz_id):
+    if is_student_authorised(request, code):
+        course = Course.objects.get(code=code)
+        quiz = Quiz.objects.get(id=quiz_id)
+        questions = quiz.question_set.all()
+        student = Student.objects.get(student_id=request.session['student_id'])
+
+        for question in questions:
+            answer_text = request.POST.get(str(question.id))
+            student_answer = StudentAnswer(
+                student=student,
+                quiz=quiz,
+                question=question,
+                answer_text=answer_text
+            )
+            try:
+                student_answer.save()
+            except:
+                redirect('myQuizzes', code=code)
+        return redirect('myQuizzes', code=code)
+    else:
+        return redirect('std_login')
+
+
+def quizResult(request, code, quiz_id):
+    if is_student_authorised(request, code):
+        course = Course.objects.get(code=code)
+        quiz = Quiz.objects.get(id=quiz_id)
+        questions = quiz.question_set.all()
+
+        try:
+            student = Student.objects.get(student_id=request.session['student_id'])
+            student_answers = StudentAnswer.objects.filter(student=student, quiz=quiz)
+
+            quiz.total_marks_obtained = None  # Faculty grading needed
+            quiz.total_marks = sum(q.marks for q in questions)
+            quiz.percentage = None
+
+        except:
+            quiz.total_marks_obtained = 0
+            quiz.total_marks = 0
+            quiz.percentage = 0
+
+        for question in questions:
+            try:
+                student_answer = StudentAnswer.objects.get(student=student, question=question)
+                question.student_answer = student_answer.answer_text
+            except:
+                question.student_answer = None
+
+        return render(request, 'main/quizResult.html', {
+            'course': course,
+            'quiz': quiz,
+            'questions': questions,
+            'student': student
+        })
+    else:
+        return redirect('std_login')
+
+
+def quizSummary(request, code, quiz_id):
+    if is_faculty_authorised(request, code):
+        course = Course.objects.get(code=code)
+        quiz = Quiz.objects.get(id=quiz_id)
+        questions = quiz.question_set.all()
+        students = Student.objects.filter(course=course)
+
+        total_students = students.count()
+
+        # Faculty will review and grade
+        for student in students:
+            answers = StudentAnswer.objects.filter(student=student, quiz=quiz)
+            student.answers = answers
+            student.total_marks_obtained = None  # until graded
+            student.attempted = answers.exists()
+            for ans in answers:
+                student.submission_time = ans.created_at.strftime("%a, %d-%b-%y at %I:%M %p")
+
+        if request.method == 'POST':
+            quiz.publish_status = True
+            quiz.save()
+            return redirect('quizSummary', code=code, quiz_id=quiz.id)
+
+        context = {
+            'course': course,
+            'quiz': quiz,
+            'questions': questions,
+            'total_students': total_students,
+            'students': students,
+            'faculty': Faculty.objects.get(faculty_id=request.session['faculty_id'])
+        }
+        return render(request, 'main/quizSummaryFaculty.html', context)
+    else:
+        return redirect('std_login')
